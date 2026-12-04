@@ -217,9 +217,18 @@ async function cobrarNaMaquininha(valorTotalCentavos, jsonVendaFinal) {
 
     console.log('🔍 Retorno da Maquininha:', statusMP);
     if (statusMP.status === 'approved') return statusMP.raw_status;
-    if (statusMP.status === 'canceled') throw new Error('Pagamento cancelado na máquina.');
+    if (statusMP.status === 'canceled') {
+      // Cobrança encerrada sem pagamento (recusada, cancelada ou expirada): a próxima tentativa é uma cobrança nova
+      const erro = new Error(statusMP.message || 'Pagamento cancelado na máquina.');
+      erro.cobrancaEncerrada = true;
+      throw erro;
+    }
+    if (statusMP.status === 'pending' && statusMP.message) {
+      exibirStatusPagamento(statusMP.message);
+    }
   }
-  throw new Error('Tempo esgotado na máquina.');
+  // A cobrança continua aberta na maquininha: confirmar de novo volta a acompanhar a mesma cobrança
+  throw new Error('Tempo esgotado. Se o cliente já pagou, toque em Confirmar novamente.');
 }
 
 async function processarVendaFinal() {
@@ -257,8 +266,8 @@ async function processarVendaFinal() {
     pagamentoEmAndamento = false;
 
     // Em erro de rede ou timeout o ID é mantido: confirmar de novo reaproveita a cobrança da maquininha.
-    // Só um cancelamento gera ID novo.
-    if (e.message.includes('cancelado')) {
+    // Só uma cobrança encerrada sem pagamento gera ID novo.
+    if (e.cobrancaEncerrada) {
       idVendaGlobal = 'V' + Date.now();
       Storage.setSaleID(idVendaGlobal);
     }

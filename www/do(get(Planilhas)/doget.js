@@ -241,55 +241,15 @@ function doPost(e) {
       return respostaJSON({ status: "success", message: "Cliente cadastrado com sucesso" });
     }
 
-    // --- ROTA 3: Iniciar Intenção de Pagamento na Point ---
+    // --- ROTA 3: Cobrar na maquininha Point (Orders API) ---
     // Token e maquininha vêm das Propriedades do script; o que o navegador enviar é ignorado
     if (data.config) {
-      var mp = credenciaisMP();
-      var token = mp.token;
-      var deviceId = mp.deviceId;
-      var valorParaMaquininha = Number.parseInt(data.config.amount);
-
+      var valorCentavos = Number.parseInt(data.config.amount, 10);
       // Pegamos o ID da venda do primeiro item do carrinho
       var idVenda = data.itens && data.itens.length > 0 ? data.itens[0]["ID Venda"].toString() : "V" + Date.now();
 
-      if (valorParaMaquininha > 0) {
-
-        // 🚨 COMANDO DE CHOQUE: Limpa a maquininha antes de enviar a nova!
-        cancelarIntencoesPendentes(deviceId, token);
-        Utilities.sleep(1500); // Pausa 1.5s para o Mercado Pago processar a limpeza
-
-        // Chamada para a função auxiliar externa
-        var resMP = acionarMaquinaPoint(
-          valorParaMaquininha,
-          idVenda,
-          token,
-          deviceId,
-          data.config.payment || null
-        );
-
-        var responseText = resMP.getContentText();
-        var resObj = JSON.parse(responseText);
-        var responseCode = resMP.getResponseCode(); // Captura o código HTTP (ex: 201, 409, 400)
-
-        // Caso A: Sucesso (Intenção criada)
-        if (resObj.id) {
-          return respostaJSON({ status: "success", intent_id: resObj.id });
-        }
-
-        // Caso B: Erro 409 - Maquininha com pagamento pendente (Ocupada)
-        if (responseCode === 409 || resObj.error === "2205") {
-          return respostaJSON({
-            status: "error",
-            message: "A maquininha está ocupada com outro pedido. Cancele a operação atual no botão VERMELHO da maquininha e tente novamente."
-          });
-        }
-
-        // Caso C: Outros erros (Token inválido, DeviceID errado, etc)
-        console.error("Erro retornado pelo Mercado Pago: " + responseText);
-        return respostaJSON({
-          status: "error",
-          message: "Erro na Point: " + (resObj.message || "Verifique a conexão da máquina.")
-        });
+      if (valorCentavos > 0) {
+        return criarCobrancaPoint(valorCentavos, idVenda);
       }
     }
 
@@ -413,105 +373,225 @@ function registrarVendaNaPlanilha(data) {
 }
 
 // ======================================================
-// 4. INTEGRAÇÃO MERCADO PAGO E AUXILIARES
+// 4. INTEGRAÇÃO MERCADO PAGO POINT (ORDERS API)
+// Docs: https://www.mercadopago.com.br/developers/pt/docs/mp-point/payment-processing
 // ======================================================
 
-// ======================================================
-// INTEGRAÇÃO MERCADO PAGO ATUALIZADA (V2)
-// ======================================================
+var MP_API = "https://api.mercadopago.com";
 
-function acionarMaquinaPoint(valorCentavos, idVenda, token, deviceId, paymentConfig) {
-  const url = "https://api.mercadopago.com/point/integration-api/devices/" + deviceId + "/payment-intents";
-
-  const payload = {
-    "amount": valorCentavos,
-    "description": "Venda 3FIT - ID " + idVenda,
-    "additional_info": {
-      "external_reference": idVenda,
-      "print_on_terminal": true
-    }
-  };
-
-  if (paymentConfig) {
-    payload.payment = paymentConfig;
-  }
-
-  const options = {
-    "method": "post",
-    "headers": {
-      "Authorization": "Bearer " + token,
-      "Content-Type": "application/json",
-      "X-Idempotency-Key": "ID-" + idVenda // Chave para evitar duplicidade
-    },
-    "payload": JSON.stringify(payload),
-    "muteHttpExceptions": true
-  };
-
-  return UrlFetchApp.fetch(url, options);
+function tokenMP() {
+  var token = PropertiesService.getScriptProperties().getProperty("MP_TOKEN");
+  if (!token) throw new Error("Configure MP_TOKEN nas Propriedades do script.");
+  return token;
 }
 
-function consultarStatusPagamento(intentId) {
-  var token = credenciaisMP().token;
-  var url = "https://api.mercadopago.com/point/integration-api/payment-intents/" + intentId + "?t=" + new Date().getTime();
-  var options = {
-    "method": "get",
-    "headers": {
-      "Authorization": "Bearer " + token,
-      "Content-Type": "application/json",
-      "Cache-Control": "no-cache"
+function chamarMP(metodo, caminho, corpo, cabecalhosExtras) {
+  var headers = { "Authorization": "Bearer " + tokenMP() };
+  Object.keys(cabecalhosExtras || {}).forEach(function (k) { headers[k] = cabecalhosExtras[k]; });
+
+  var options = { "method": metodo, "headers": headers, "muteHttpExceptions": true };
+  if (corpo) {
+    options.contentType = "application/json";
+    options.payload = JSON.stringify(corpo);
+  }
+
+  var res = UrlFetchApp.fetch(MP_API + caminho, options);
+  var texto = res.getContentText();
+  var json = {};
+  try { json = texto ? JSON.parse(texto) : {}; } catch (e) { json = { message: texto }; }
+  return { codigo: res.getResponseCode(), json: json };
+}
+
+// Os erros da Orders API vêm como { errors: [{ code, message }] }
+function erroMP(json) {
+  var e = (json.errors && json.errors[0]) || {};
+  return { code: e.code || json.error || "", message: e.message || json.message || "" };
+}
+
+// Cria a cobrança na maquininha. O mesmo ID de venda com o mesmo valor reaproveita a
+// mesma order (X-Idempotency-Key), então repetir após falha de rede não cobra duas vezes.
+function criarCobrancaPoint(valorCentavos, idVenda) {
+  var mp = credenciaisMP();
+  // external_reference aceita só letras, números, - e _ (máx. 64)
+  var referencia = String(idVenda).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 64) || ("V" + Date.now());
+  var chave = referencia + "-" + valorCentavos;
+
+  // Libera a maquininha se ainda houver uma cobrança anterior abandonada (outra venda ou outro valor)
+  var cache = CacheService.getScriptCache();
+  var anterior = cache.get("mp_ultima_order");
+  if (anterior) {
+    var ant = JSON.parse(anterior);
+    if (ant.chave !== chave && cancelarOrderPoint(ant.id)) {
+      Utilities.sleep(1500);
+    }
+  }
+
+  var res = chamarMP("post", "/v1/orders", {
+    "type": "point",
+    "external_reference": referencia,
+    "description": "Venda 3FIT " + referencia,
+    "expiration_time": "PT5M",
+    "transactions": {
+      "payments": [{ "amount": (valorCentavos / 100).toFixed(2) }]
     },
-    "muteHttpExceptions": true
-  };
-
-  try {
-    var response = UrlFetchApp.fetch(url, options);
-    var data = JSON.parse(response.getContentText());
-
-    // 1. Pega o status geral da maquininha
-    var mpStatus = (data.state || data.status || "").toUpperCase();
-    
-    // 2. CRIA A VARIÁVEL paymentStatus com segurança (isso resolve o seu ReferenceError)
-    var paymentStatus = "";
-    if (data.payment && data.payment.state) {
-      paymentStatus = data.payment.state.toUpperCase();
+    "config": {
+      "point": {
+        "terminal_id": mp.deviceId,
+        "print_on_terminal": "seller_ticket"
+      }
     }
+  }, { "X-Idempotency-Key": chave });
 
-    var statusFinal = "pending";
+  if (res.codigo >= 200 && res.codigo < 300 && res.json.id) {
+    cache.put("mp_ultima_order", JSON.stringify({ id: res.json.id, chave: chave }), 21600);
+    return respostaJSON({ status: "success", intent_id: res.json.id });
+  }
 
-    // 3. Verifica se foi Aprovado/Finalizado
-    if (mpStatus === "FINISHED" || mpStatus === "CLOSED" || mpStatus === "PROCESSED" || paymentStatus === "APPROVED") {
-      statusFinal = "approved";
-    }
-    // 4. Verifica se foi Cancelado/Rejeitado
-    else if (mpStatus === "CANCELED" || mpStatus === "ABANDONED" || mpStatus === "EXPIRED" || mpStatus === "FAILED" || paymentStatus === "REJECTED") {
-      statusFinal = "canceled";
-    }
+  var erro = erroMP(res.json);
+  console.error("Erro ao criar order no Mercado Pago (" + res.codigo + "): " + JSON.stringify(res.json));
 
-    // 5. Retorna para o seu App
+  if (erro.code === "already_queued_order_for_terminal") {
     return respostaJSON({
-      status: statusFinal,
-      raw_status: paymentStatus !== "" ? paymentStatus : mpStatus,
-      json_completo: data
+      status: "error",
+      message: "A maquininha está ocupada com outra cobrança. Cancele no botão VERMELHO da maquininha e tente novamente."
     });
+  }
+  if (erro.code === "forbidden_checking_terminal_owner") {
+    return respostaJSON({ status: "error", message: "Esta maquininha não está vinculada à conta Mercado Pago do token." });
+  }
+  if (res.codigo === 401) {
+    return respostaJSON({ status: "error", message: "Token do Mercado Pago inválido. Verifique MP_TOKEN." });
+  }
+  return respostaJSON({
+    status: "error",
+    message: "Erro na Point: " + (erro.message || "Verifique a conexão da máquina.")
+  });
+}
+
+var MOTIVOS_RECUSA = {
+  rejected_by_issuer: "Cartão recusado pelo banco.",
+  insufficient_amount: "Saldo ou limite insuficiente.",
+  amount_limit_exceeded: "Valor acima do limite do cartão.",
+  high_risk: "Pagamento recusado por segurança.",
+  card_disabled: "Cartão bloqueado ou desativado.",
+  bad_filled_card_data: "Dados do cartão incorretos.",
+  max_attempts_exceeded: "Limite de tentativas excedido.",
+  required_call_for_authorize: "O cliente precisa autorizar a compra com o banco.",
+  canceled_on_terminal: "Pagamento cancelado na maquininha.",
+  canceled_by_api: "Cobrança cancelada."
+};
+
+var TIPOS_PAGAMENTO = {
+  credit_card: "POINT_CREDITO",
+  debit_card: "POINT_DEBITO",
+  voucher_card: "POINT_VOUCHER",
+  qr: "POINT_PIX_QR"
+};
+
+// Status da order: created | at_terminal | action_required | processed | failed | canceled | expired | refunded
+// Devolve ao app: approved (pago), canceled (encerrado sem pagar) ou pending (ainda na maquininha)
+function consultarStatusPagamento(orderId) {
+  try {
+    if (!/^[A-Za-z0-9]+$/.test(String(orderId))) {
+      return respostaJSON({ status: "error", message: "ID de cobrança inválido." });
+    }
+
+    var res = chamarMP("get", "/v1/orders/" + orderId);
+    if (res.codigo !== 200) {
+      return respostaJSON({ status: "error", message: erroMP(res.json).message || ("HTTP " + res.codigo) });
+    }
+
+    var order = res.json;
+    var pagamento = (order.transactions && order.transactions.payments && order.transactions.payments[0]) || {};
+    var detalhe = pagamento.status_detail || order.status_detail || "";
+
+    if (order.status === "processed") {
+      var tipo = (pagamento.payment_method && pagamento.payment_method.type) || "";
+      return respostaJSON({
+        status: "approved",
+        raw_status: TIPOS_PAGAMENTO[tipo] || ("POINT_" + (tipo || "PAGO").toUpperCase())
+      });
+    }
+
+    if (order.status === "failed" || order.status === "canceled" || order.status === "expired" || order.status === "refunded") {
+      var mensagem = MOTIVOS_RECUSA[detalhe]
+        || (order.status === "expired" ? "A cobrança expirou na maquininha."
+          : order.status === "refunded" ? "Pagamento estornado."
+          : order.status === "canceled" ? "Pagamento cancelado na maquininha."
+          : "Pagamento recusado.");
+      return respostaJSON({ status: "canceled", raw_status: order.status.toUpperCase(), message: mensagem });
+    }
+
+    if (order.status === "action_required") {
+      return respostaJSON({ status: "pending", raw_status: "ACTION_REQUIRED", message: "Confirme a operação na maquininha." });
+    }
+
+    // created ou at_terminal: o cliente ainda não pagou
+    return respostaJSON({ status: "pending", raw_status: (order.status || "").toUpperCase() });
 
   } catch (err) {
     return respostaJSON({ status: "error", message: err.toString() });
   }
 }
 
-// Função para limpar a tela da máquina antes de uma nova venda
-function cancelarIntencoesPendentes(deviceId, token) {
+// Cancela uma order que ainda não foi paga. Devolve true se o Mercado Pago aceitou o cancelamento.
+// Se a order já estiver na tela da maquininha, o cancelamento é assíncrono (HTTP 202).
+function cancelarOrderPoint(orderId) {
   try {
-    var url = "https://api.mercadopago.com/point/integration-api/devices/" + deviceId + "/payment-intents";
-    var options = {
-      "method": "delete",
-      "headers": {
-        "Authorization": "Bearer " + token
-      },
-      "muteHttpExceptions": true
-    };
-    UrlFetchApp.fetch(url, options);
+    var res = chamarMP("post", "/v1/orders/" + orderId + "/cancel", null, {
+      "X-Idempotency-Key": "cancel-" + orderId,
+      "x-allow-cancelable-status": "at_terminal"
+    });
+    return res.codigo === 200 || res.codigo === 202;
   } catch (e) {
-    // Apenas ignora se não houver nada para limpar
+    return false;
   }
+}
+
+// ======================================================
+// CONFIGURAÇÃO DA MAQUININHA (rodar 1x pelo editor do Apps Script)
+// Selecione "configurarMaquininhaPDV" e clique em Executar. Veja o resultado no Registro de execução.
+// - Lista as maquininhas da conta
+// - Se MP_DEVICE_ID estiver vazio e houver só uma maquininha, grava o ID dela
+// - Coloca a maquininha escolhida no modo PDV (necessário para receber cobranças pela API)
+// ======================================================
+function configurarMaquininhaPDV() {
+  var props = PropertiesService.getScriptProperties();
+  var res = chamarMP("get", "/terminals/v1/list?limit=50");
+  if (res.codigo !== 200) {
+    throw new Error("Não consegui listar as maquininhas (" + res.codigo + "): " + JSON.stringify(res.json));
+  }
+
+  var terminais = (res.json.data && res.json.data.terminals) || [];
+  console.log("Maquininhas encontradas: " + JSON.stringify(terminais, null, 2));
+  if (terminais.length === 0) {
+    throw new Error("Nenhuma maquininha vinculada. Vincule a Point no app Mercado Pago (associada a uma loja e caixa).");
+  }
+
+  var terminalId = props.getProperty("MP_DEVICE_ID");
+  if (!terminalId) {
+    if (terminais.length > 1) {
+      throw new Error("Há mais de uma maquininha. Copie o \"id\" da correta para MP_DEVICE_ID e rode de novo.");
+    }
+    terminalId = terminais[0].id;
+    props.setProperty("MP_DEVICE_ID", terminalId);
+    console.log("MP_DEVICE_ID gravado: " + terminalId);
+  }
+
+  var terminal = terminais.filter(function (t) { return t.id === terminalId; })[0];
+  if (!terminal) {
+    throw new Error("MP_DEVICE_ID (" + terminalId + ") não está na lista acima. Corrija a propriedade.");
+  }
+  if (terminal.operating_mode === "PDV") {
+    console.log("Pronto: " + terminalId + " já está no modo PDV.");
+    return;
+  }
+
+  var setup = chamarMP("patch", "/terminals/v1/setup", {
+    "terminals": [{ "id": terminalId, "operating_mode": "PDV" }]
+  });
+  if (setup.codigo !== 200) {
+    throw new Error("Falha ao ativar o modo PDV (" + setup.codigo + "): " + JSON.stringify(setup.json));
+  }
+  console.log("Modo PDV ativado em " + terminalId + ". Reinicie a maquininha para aplicar.");
 }
