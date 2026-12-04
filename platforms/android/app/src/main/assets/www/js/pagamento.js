@@ -147,7 +147,12 @@ async function dispararPagamentoNaMaquina() {
   btn.innerText = 'Processando...';
 
   $('modalPagamento').classList.remove('oculto');
-  exibirStatusPagamento("Aguardando ação na Maquininha... <br><br> <b class='aviso-maquininha'>Faça o Pagamento na Maquininha, Caso o valor não apareceça aperte o botão verde</b>");
+  exibirStatusPagamento(
+    "Aguardando ação na Maquininha... <br><br>" +
+    "<b class='aviso-maquininha'>Faça o pagamento na maquininha.</b>" +
+    "<span class='aviso-maquininha-ajuda'>Se o valor não aparecer, toque na tela da maquininha no botão:<br>" +
+    "<span class='botao-atualizar-desenho' aria-hidden='true'>Atualizar</span></span>"
+  );
 
   await processarVendaFinal();
 
@@ -217,9 +222,18 @@ async function cobrarNaMaquininha(valorTotalCentavos, jsonVendaFinal) {
 
     console.log('🔍 Retorno da Maquininha:', statusMP);
     if (statusMP.status === 'approved') return statusMP.raw_status;
-    if (statusMP.status === 'canceled') throw new Error('Pagamento cancelado na máquina.');
+    if (statusMP.status === 'canceled') {
+      // Cobrança encerrada sem pagamento (recusada, cancelada ou expirada): a próxima tentativa é uma cobrança nova
+      const erro = new Error(statusMP.message || 'Pagamento cancelado na máquina.');
+      erro.cobrancaEncerrada = true;
+      throw erro;
+    }
+    if (statusMP.status === 'pending' && statusMP.message) {
+      exibirStatusPagamento(statusMP.message);
+    }
   }
-  throw new Error('Tempo esgotado na máquina.');
+  // A cobrança continua aberta na maquininha: confirmar de novo volta a acompanhar a mesma cobrança
+  throw new Error('Tempo esgotado. Se o cliente já pagou, toque em Confirmar novamente.');
 }
 
 async function processarVendaFinal() {
@@ -250,15 +264,19 @@ async function processarVendaFinal() {
       throw new Error('Erro ao gravar planilha: ' + finalData.message);
     }
 
-    mostrarSucesso(gerarReciboPDF(jsonVendaFinal));
+    if (Storage.getOrigin() === 'externo') {
+      mostrarSucesso(gerarReciboPDF(jsonVendaFinal));
+    } else {
+      mostrarSucessoQuiosque();
+    }
   } catch (e) {
     ErrorHandler.show(e.message);
     $('modalPagamento').classList.add('oculto');
     pagamentoEmAndamento = false;
 
     // Em erro de rede ou timeout o ID é mantido: confirmar de novo reaproveita a cobrança da maquininha.
-    // Só um cancelamento gera ID novo.
-    if (e.message.includes('cancelado')) {
+    // Só uma cobrança encerrada sem pagamento gera ID novo.
+    if (e.cobrancaEncerrada) {
       idVendaGlobal = 'V' + Date.now();
       Storage.setSaleID(idVendaGlobal);
     }
@@ -273,6 +291,21 @@ function exibirStatusPagamento(mensagem) {
   `;
 }
 
+// Tablet (caixa): sem recibo; mostra a confirmação e volta sozinho para a tela inicial
+const TEMPO_SUCESSO_MS = 3000;
+
+function mostrarSucessoQuiosque() {
+  document.querySelector('#modalPagamento .modal-content').innerHTML = `
+    <h2 class="titulo-sucesso">✅ Venda Realizada!</h2>
+    <p class="texto-sucesso">Obrigado pela compra!</p>
+  `;
+  setTimeout(() => {
+    Storage.clearSale();
+    Router.backToLogin();
+  }, TEMPO_SUCESSO_MS);
+}
+
+// Web: oferece o recibo e espera o usuário voltar
 function mostrarSucesso(urlRecibo) {
   document.querySelector('#modalPagamento .modal-content').innerHTML = `
     <h2 class="titulo-sucesso">✅ Venda Realizada!</h2>
